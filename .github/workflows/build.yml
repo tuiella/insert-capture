@@ -1,0 +1,54 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write # 태그 푸시 때 릴리스를 만들기 위해 필요
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        shell: cmd
+        run: build.bat test
+
+      - name: Build
+        shell: cmd
+        run: build.bat
+
+      - name: Check version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $ver = (Get-Item InsertCapture.exe).VersionInfo.FileVersion
+          if (-not $ver.StartsWith($tag)) { throw "태그 $tag 와 exe 버전 $ver 이 다릅니다. src/InsertCapture.cs의 AssemblyVersion을 확인하세요." }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item InsertCapture.exe, README.md, LICENSE, CHANGELOG.md dist/
+          Compress-Archive -Path dist/* -DestinationPath InsertCapture.zip
+          (Get-FileHash InsertCapture.zip -Algorithm SHA256).Hash | Out-File -Encoding ascii InsertCapture.zip.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InsertCapture
+          path: |
+            InsertCapture.zip
+            InsertCapture.zip.sha256
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" InsertCapture.zip InsertCapture.zip.sha256 --title "Insert 캡처 ${{ github.ref_name }}" --generate-notes
