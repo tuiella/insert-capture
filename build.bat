@@ -11,14 +11,14 @@ set OPTS=/nologo /codepage:65001 /optimize+ /platform:anycpu
 
 if /i "%~1"=="test" goto test
 
-"%CSC%" %OPTS% /target:winexe /win32icon:assets\app.ico /out:InsertCapture.exe %REFS% src\InsertCapture.cs
+"%CSC%" %OPTS% /target:winexe /win32icon:assets\app.ico /out:InsertCapture.exe %REFS% src\*.cs
 if errorlevel 1 (echo Build failed & exit /b 1)
 echo Build OK: InsertCapture.exe
 exit /b 0
 
 :test
 if not exist build mkdir build
-"%CSC%" %OPTS% /target:exe /main:InsertCapture.Tests.HotkeyTests /out:build\Tests.exe %REFS% src\InsertCapture.cs tests\HotkeyTests.cs
+"%CSC%" %OPTS% /target:exe /main:InsertCapture.Tests.HotkeyTests /out:build\Tests.exe %REFS% src\*.cs tests\*.cs
 if errorlevel 1 (echo Test build failed & exit /b 1)
 build\Tests.exe
 exit /b %errorlevel%

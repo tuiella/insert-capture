@@ -25,6 +25,11 @@ namespace InsertCapture.Tests
             SwallowOnlyWhenEnabled();
             RecordingCapturesNextKey();
             KeyNamesAndValidity();
+            HighlightKeySharesInsert();
+            LostKeyUpRecovers();
+            RecordingIgnoresSystemKeys();
+            HighlightTests.Run(Check);
+            AppTests.Run(Check);
 
             Console.WriteLine();
             Console.WriteLine(failures == 0
@@ -153,9 +158,75 @@ namespace InsertCapture.Tests
             Check(!KeyNames.IsRisky(new Hotkey(0x7B, HotkeyMods.None)), "F12 단독은 경고하지 않음");
         }
 
+        private static void HighlightKeySharesInsert()
+        {
+            // 기본값: 스크린샷 Insert, 하이라이트 Alt+Insert
+            Harness h = new Harness(Hotkey.Default);
+            int highlights = 0;
+            h.Hook.HighlightKey = Hotkey.DefaultHighlight;
+            h.Hook.HighlightPressed += delegate { highlights++; };
+
+            h.Tap(Insert);
+            Check(h.Count == 1 && highlights == 0, "Insert → 스크린샷만");
+            h.Mods = HotkeyMods.Alt;
+            h.Tap(Insert, SysDown, SysUp);
+            Check(h.Count == 1 && highlights == 1, "Alt+Insert → 하이라이트만 (스크린샷 안 찍힘)");
+            h.Mods = HotkeyMods.Shift;
+            h.Tap(Insert);
+            Check(h.Count == 2 && highlights == 1, "Shift+Insert → 스크린샷 (Shift는 허용)");
+            h.Mods = HotkeyMods.Ctrl;
+            h.Tap(Insert);
+            Check(h.Count == 2 && highlights == 1, "Ctrl+Insert → 둘 다 아님");
+
+            h.Mods = HotkeyMods.None;
+            h.Hook.HighlightKey = new Hotkey(F14, HotkeyMods.None);
+            h.Tap(F14);
+            Check(highlights == 2 && h.Count == 2, "하이라이트를 다른 키(F14)로 바꾸면 그 키로 동작");
+            h.Hook.HighlightKey = Hotkey.None;
+            h.Tap(F14);
+            Check(highlights == 2, "하이라이트 단축키가 없으면 반응 없음");
+
+            h.Hook.HighlightKey = new Hotkey(F14, HotkeyMods.None);
+            h.Hook.Swallow = true;
+            Check(h.Hook.HandleKey(F14, Down) && h.Hook.HandleKey(F14, Up), "전달 안 함 옵션은 하이라이트 키에도 적용");
+        }
+
+        private static void LostKeyUpRecovers()
+        {
+            Harness h = new Harness(Hotkey.Default);
+            int time = int.MaxValue - 100; // 시계가 한 바퀴 돌아도 문제없어야 한다
+            h.Hook.TickProvider = delegate { return time; };
+            h.Hook.HandleKey(Insert, Down); // 관리자 승인 창이 떠서 뗌 신호를 놓침
+            time = unchecked(time + 5000);
+            h.Tap(Insert);
+            Check(h.Count == 2, "키를 뗀 신호를 놓쳐도 다음에 누르면 바로 캡처");
+
+            h.Hook.HandleKey(Insert, Down);
+            for (int i = 0; i < 50; i++) { time = unchecked(time + (i == 0 ? 1000 : 33)); h.Hook.HandleKey(Insert, Down); }
+            Check(h.Count == 3, "오래 꾹 누르고 있어도(반복 시작이 1초로 느려도) 한 장만");
+        }
+
+        private static void RecordingIgnoresSystemKeys()
+        {
+            const int Tab = 0x09, Enter = 0x0D;
+            Harness h = new Harness(Hotkey.Default);
+            List<Hotkey> got = new List<Hotkey>();
+            h.Hook.RecordNext(delegate(Hotkey k) { got.Add(k); });
+            h.Mods = HotkeyMods.Alt;
+            Check(!h.Hook.HandleKey(Tab, SysDown), "새 키 대기 중 Alt+Tab: 창 전환은 그대로 동작");
+            Check(got.Count == 1 && !got[0].IsValid && !h.Hook.IsRecording, "새 키 대기 중 Alt+Tab: 단축키로 받지 않고 취소");
+
+            h.Mods = HotkeyMods.None;
+            h.Hook.HeldProvider = delegate(int vk) { return vk == Enter; }; // Enter로 "변경" 단추를 누름
+            h.Hook.RecordNext(delegate(Hotkey k) { got.Add(k); });
+            Check(!h.Hook.HandleKey(Enter, Down) && got.Count == 1, "단추를 누른 Enter의 반복 입력은 새 키로 받지 않음");
+            Check(!h.Hook.HandleKey(Enter, Up), "그 Enter를 뗀 신호를 삼키지 않음");
+            Check(h.Hook.HandleKey(Enter, Down) && got.Count == 2, "떼었다가 다시 누르면 받음");
+        }
+
         // ── 도우미 ──────────────────────────────────────────────
 
-        private static void Check(bool ok, string name)
+        internal static void Check(bool ok, string name)
         {
             Console.WriteLine((ok ? "  통과  " : "  실패  ") + name);
             if (ok) passed++; else failures++;
@@ -172,6 +243,7 @@ namespace InsertCapture.Tests
                 Hook = new KeyboardHook(false);
                 Hook.Key = key;
                 Hook.ModsProvider = delegate { return Mods; };
+                Hook.HeldProvider = delegate { return false; };
                 Hook.Pressed += delegate { Count++; };
             }
 

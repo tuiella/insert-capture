@@ -1,8 +1,9 @@
-// Insert 캡처 - 단축키(기본 Insert) 한 번으로 게임 화면을 저장하는 트레이 프로그램
+// Insert 캡처 - 단축키 한 번으로 게임 스크린샷(기본 Insert)과 하이라이트 영상(기본 Alt+Insert)을 저장하는 트레이 프로그램
 // 빌드: build.bat (Windows 기본 .NET Framework 4 컴파일러 사용, C# 5 문법)
 // https://opensource.org/licenses/MIT - LICENSE 파일 참고
 
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
@@ -19,7 +20,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Insert 캡처")]
 [assembly: System.Reflection.AssemblyProduct("Insert 캡처")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
+// Windows DLL은 System32에서만 찾는다. exe와 같은 폴더의 dxgi.dll(게임 그래픽 모드 등)을 잘못 불러오지 않게
+[assembly: System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
 
 namespace InsertCapture
 {
@@ -28,11 +31,13 @@ namespace InsertCapture
         [STAThread]
         private static void Main(string[] args)
         {
-            bool autostart = false, restarting = false;
+            bool autostart = false, restarting = false, wantHighlight = false, wantScreenshot = false;
             foreach (string a in args)
             {
                 if (string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase)) autostart = true;
                 if (string.Equals(a, "--restart", StringComparison.OrdinalIgnoreCase)) restarting = true;
+                if (string.Equals(a, "--highlight", StringComparison.OrdinalIgnoreCase)) wantHighlight = true;
+                if (string.Equals(a, "--screenshot", StringComparison.OrdinalIgnoreCase)) wantScreenshot = true;
             }
 
             // 관리자/일반 권한 인스턴스끼리도 서로 찾을 수 있도록 누구나 열 수 있는 보안 설정으로 만든다
@@ -55,11 +60,15 @@ namespace InsertCapture
 
             bool dummy;
             EventWaitHandle showSignal = SharedHandles.CreateEvent("Local\\InsertCapture_Show", out dummy);
+            EventWaitHandle shotSignal = SharedHandles.CreateEvent("Local\\InsertCapture_Screenshot", out dummy);
+            EventWaitHandle highlightSignal = SharedHandles.CreateEvent("Local\\InsertCapture_Highlight", out dummy);
 
             if (alreadyRunning)
             {
-                // 이미 실행 중이면 그쪽의 설정 창을 띄우고 끝낸다
-                if (!autostart && showSignal != null)
+                // 이미 실행 중이면: --highlight / --screenshot은 그쪽에 저장을 요청하고, 그 밖에는 설정 창을 띄운다
+                if (wantHighlight && highlightSignal != null) highlightSignal.Set();
+                else if (wantScreenshot && shotSignal != null) shotSignal.Set();
+                else if (!autostart && showSignal != null)
                 {
                     Native.AllowSetForegroundWindow(uint.MaxValue);
                     showSignal.Set();
@@ -76,11 +85,13 @@ namespace InsertCapture
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            TrayApp app = new TrayApp(showSignal, autostart);
+            TrayApp app = new TrayApp(showSignal, shotSignal, highlightSignal, autostart);
             if (!app.Failed) Application.Run(app);
 
             GC.KeepAlive(mutex);
             GC.KeepAlive(showSignal);
+            GC.KeepAlive(shotSignal);
+            GC.KeepAlive(highlightSignal);
         }
     }
 
@@ -103,7 +114,12 @@ namespace InsertCapture
         private readonly NotifyIcon tray;
         private readonly Control invoker;
         private readonly KeyboardHook hook;
-        private readonly SoundPlayer shutter;
+        private readonly SoundPlayer shutter, highlightStartSound, highlightDoneSound;
+        private HighlightRecorder recorder;
+        private int highlightsSaving;
+        private long lastHighlightPress;
+        private readonly List<Task> saving = new List<Task>(); // 종료할 때 마저 기다릴 저장 작업
+        private readonly EventHandler displayChanged;
         private ToolStripMenuItem openLastItem;
         private SettingsForm settingsForm;
         private System.Windows.Forms.Timer elevationTimer;
@@ -114,7 +130,7 @@ namespace InsertCapture
         private int sessionCount;
         private bool exiting;
 
-        public TrayApp(EventWaitHandle showSignal, bool autostart)
+        public TrayApp(EventWaitHandle showSignal, EventWaitHandle shotSignal, EventWaitHandle highlightSignal, bool autostart)
         {
             Config = Settings.Load();
             AppIconImage = AppIcon.Create();
@@ -122,8 +138,9 @@ namespace InsertCapture
             invoker = new Control();
             IntPtr forceHandle = invoker.Handle; // UI 스레드로 작업을 넘기기 위한 숨은 컨트롤
 
-            shutter = new SoundPlayer(new MemoryStream(Shutter.BuildWav()));
-            try { shutter.Load(); } catch { }
+            shutter = LoadSound(Shutter.BuildWav());
+            highlightStartSound = LoadSound(Shutter.BuildTones(880));
+            highlightDoneSound = LoadSound(Shutter.BuildTones(660, 990));
 
             tray = new NotifyIcon();
             tray.Icon = AppIconImage;
@@ -145,8 +162,10 @@ namespace InsertCapture
             {
                 hook = new KeyboardHook();
                 hook.Key = Config.Hotkey;
+                hook.HighlightKey = Config.HighlightHotkey;
                 hook.Swallow = Config.SwallowKey;
                 hook.Pressed += delegate { invoker.BeginInvoke((MethodInvoker)CaptureNow); };
+                hook.HighlightPressed += delegate { invoker.BeginInvoke((MethodInvoker)SaveHighlightNow); };
             }
             catch (Exception ex)
             {
@@ -158,7 +177,11 @@ namespace InsertCapture
             }
 
             tray.Visible = true;
-            if (showSignal != null) ListenForShowRequests(showSignal);
+            ListenForRequests(showSignal, shotSignal, highlightSignal);
+            ApplyHighlightSettings();
+            displayChanged = delegate { HighlightRecorder rec = recorder; if (rec != null) rec.DisplayChanged(); };
+            SystemEvents.DisplaySettingsChanged += displayChanged;
+            if (Elevation.IsSelf) Task.Factory.StartNew(delegate { Startup.Repair(); });
 
             if (!Elevation.IsSelf)
             {
@@ -172,9 +195,18 @@ namespace InsertCapture
             if (!autostart)
             {
                 ShowBalloon(4000, "Insert 캡처 실행 중" + (Elevation.IsSelf ? " (관리자)" : ""),
-                    "게임 중에 " + Config.Hotkey + " 키를 누르면 화면이 저장됩니다.\n작업 표시줄의 숨겨진 아이콘(^)을 클릭하면 설정과 종료를 할 수 있습니다.",
+                    "스크린샷: " + Config.Hotkey + "\n" +
+                    (Config.HighlightEnabled ? "하이라이트(직전 30초 + 이후 5초): " + Config.HighlightHotkey + "\n" : "") +
+                    "숨겨진 아이콘(^)을 클릭하면 설정과 종료를 할 수 있습니다.",
                     ToolTipIcon.Info, null);
             }
+        }
+
+        private static SoundPlayer LoadSound(byte[] wav)
+        {
+            SoundPlayer p = new SoundPlayer(new MemoryStream(wav));
+            try { p.Load(); } catch { }
+            return p;
         }
 
         internal KeyboardHook Hook { get { return hook; } }
@@ -185,6 +217,170 @@ namespace InsertCapture
             Config.Save();
             if (hook != null) hook.Key = key;
             UpdateTooltip();
+        }
+
+        // ── 하이라이트 ──────────────────────────────────────────
+
+        internal string HighlightStatus
+        {
+            get
+            {
+                HighlightRecorder rec = recorder;
+                if (rec == null) return "꺼짐";
+                return rec.Status;
+            }
+        }
+
+        internal void ApplyHighlightHotkey(Hotkey key)
+        {
+            Config.HighlightHotkey = key;
+            Config.Save();
+            if (hook != null) hook.HighlightKey = key;
+        }
+
+        internal void SetHighlight(bool enabled, int fps, bool fullRes, bool audio)
+        {
+            bool restart = enabled != Config.HighlightEnabled || fps != Config.HighlightFps || audio != Config.HighlightAudio
+                || fullRes != Config.HighlightFullRes;
+            Config.HighlightEnabled = enabled;
+            Config.HighlightFps = fps;
+            Config.HighlightAudio = audio;
+            Config.HighlightFullRes = fullRes;
+            Config.Save();
+            if (restart) ApplyHighlightSettings();
+        }
+
+        // 녹화할 때와 게임 목록은 녹화를 멈추지 않고 바꾼다
+        internal void SetHighlightTargets(bool onlyGames, string[] games)
+        {
+            Config.HighlightOnlyGames = onlyGames;
+            Config.HighlightGames = games;
+            Config.Save();
+            if (recorder != null) recorder.SetTargets(onlyGames, games);
+        }
+
+        private void RegisterGame(string name)
+        {
+            if (GameWindow.IsRegistered(name, Config.HighlightGames)) return;
+            List<string> names = new List<string>(Config.HighlightGames);
+            names.Add(name);
+            SetHighlightTargets(Config.HighlightOnlyGames, names.ToArray());
+            ShowBalloon(4000, "게임으로 등록했습니다", name + " 창이 앞에 있으면 이제 녹화합니다.", ToolTipIcon.Info, null);
+        }
+
+        // 설정에 맞게 백그라운드 녹화를 시작하거나 멈춘다
+        private void ApplyHighlightSettings()
+        {
+            if (recorder != null)
+            {
+                recorder.Dispose();
+                recorder = null;
+            }
+            if (Config.HighlightEnabled && !exiting)
+            {
+                recorder = new HighlightRecorder(Config.HighlightFps, Config.HighlightAudio, Config.HighlightFullRes);
+                recorder.SetTargets(Config.HighlightOnlyGames, Config.HighlightGames);
+                recorder.Start();
+            }
+        }
+
+        private void SaveHighlightNow()
+        {
+            if (exiting) return;
+            HighlightRecorder rec = recorder;
+            if (rec == null)
+            {
+                ShowBalloon(5000, "하이라이트 녹화가 꺼져 있습니다",
+                    "설정에서 하이라이트를 켜면 " + Config.HighlightHotkey + " 키로 직전 30초를 영상으로 저장할 수 있습니다.",
+                    ToolTipIcon.Info, ShowSettings);
+                return;
+            }
+
+            long trigger = Clock.Now();
+            if (lastHighlightPress != 0 && trigger - lastHighlightPress < Clock.Second) return; // 실수로 두 번 누름
+            string source = ScreenGrabber.CurrentSourceName();
+            if (rec.NothingToSave)
+            {
+                bool desktop = source == "Desktop";
+                ShowBalloon(8000, "지금은 녹화하지 않고 있습니다",
+                    desktop ? "게임을 전체 화면으로 하면 녹화를 시작합니다."
+                        : "전체 화면이 아닌 창이라 녹화하지 않았습니다.\n" + source + "을(를) 게임으로 등록하려면 이 알림을 클릭하세요.",
+                    ToolTipIcon.Info, desktop ? (MethodInvoker)ShowSettings : delegate { RegisterGame(source); });
+                return;
+            }
+            lastHighlightPress = trigger;
+
+            string name = string.Format("{0}_{1:yyyy-MM-dd_HH-mm-ss}_하이라이트.mp4", source, DateTime.Now);
+            if (Config.Sound) Play(highlightStartSound);
+            highlightsSaving++;
+            UpdateTooltip();
+
+            // 단축키를 누른 뒤 5초를 더 녹화하고 저장한다
+            double seconds = 0;
+            SaveInBackground(source, name,
+                delegate
+                {
+                    HighlightClip clip = rec.Collect(trigger, 30 * Clock.Second, 5 * Clock.Second);
+                    seconds = clip.Seconds;
+                    return clip.Write;
+                },
+                delegate(string file, Exception error)
+                {
+                    highlightsSaving--;
+                    if (exiting) return;
+                    UpdateTooltip();
+                    if (error != null)
+                    {
+                        ShowError("하이라이트 저장 실패: " + error.Message);
+                        return;
+                    }
+                    if (Config.Sound) Play(highlightDoneSound);
+                    if (Config.Notify)
+                        ShowBalloon(2500, "하이라이트 저장됨 (" + seconds.ToString("0") + "초)", Path.GetFileName(file),
+                            ToolTipIcon.None, delegate { RevealFile(file); });
+                });
+        }
+
+        // 게임이 끊기지 않도록 백그라운드에서 저장하고, 끝나면 UI 스레드에서 done을 부른다.
+        // prepare는 저장할 내용을 준비해서 "주어진 경로에 쓰는 함수"를 돌려준다.
+        private void SaveInBackground(string source, string name, Func<Action<string>> prepare, Action<string, Exception> done)
+        {
+            string root = Config.Folder;
+            string sub = Config.PerGameFolder ? source : "";
+            Task task = new Task(delegate
+            {
+                Exception error = null;
+                string file = null;
+                bool usedFallback = false;
+                try { file = FileSaver.Save(root, Settings.DefaultFolder, sub, name, prepare(), out usedFallback); }
+                catch (Exception ex) { error = ex; }
+
+                try
+                {
+                    invoker.BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (error == null)
+                        {
+                            lastFile = file;
+                            sessionCount++;
+                        }
+                        done(file, error);
+                        if (usedFallback && !exiting)
+                            ShowBalloon(8000, "저장 폴더를 쓸 수 없습니다",
+                                root + "에 저장하지 못해 " + Settings.DefaultFolder + "에 저장했습니다.",
+                                ToolTipIcon.Warning, delegate { RevealFile(file); });
+                    });
+                }
+                catch (InvalidOperationException) { } // 종료 중
+            }, TaskCreationOptions.LongRunning);
+            saving.RemoveAll(delegate(Task t) { return t.IsCompleted; });
+            saving.Add(task);
+            task.Start(TaskScheduler.Default);
+        }
+
+        private static void Play(SoundPlayer player)
+        {
+            try { player.Play(); } catch { }
         }
 
         internal void SetSwallowKey(bool swallow)
@@ -283,16 +479,25 @@ namespace InsertCapture
             catch { tray.ContextMenuStrip.Show(Cursor.Position); }
         }
 
-        private void ListenForShowRequests(EventWaitHandle showSignal)
+        // 다른 인스턴스(exe를 한 번 더 실행, --screenshot, --highlight)가 보낸 요청
+        private void ListenForRequests(EventWaitHandle show, EventWaitHandle shot, EventWaitHandle highlight)
         {
+            System.Collections.Generic.List<WaitHandle> handles = new System.Collections.Generic.List<WaitHandle>();
+            System.Collections.Generic.List<MethodInvoker> actions = new System.Collections.Generic.List<MethodInvoker>();
+            if (show != null) { handles.Add(show); actions.Add(ShowSettings); }
+            if (shot != null) { handles.Add(shot); actions.Add(CaptureNow); }
+            if (highlight != null) { handles.Add(highlight); actions.Add(SaveHighlightNow); }
+            if (handles.Count == 0) return;
+
+            WaitHandle[] waitOn = handles.ToArray();
             Thread t = new Thread(delegate()
             {
                 try
                 {
                     while (true)
                     {
-                        showSignal.WaitOne();
-                        invoker.BeginInvoke((MethodInvoker)ShowSettings);
+                        int i = WaitHandle.WaitAny(waitOn);
+                        invoker.BeginInvoke(actions[i]);
                     }
                 }
                 catch { }
@@ -339,40 +544,20 @@ namespace InsertCapture
 
             if (settings.Sound) PlayShutter();
 
-            string folder = settings.PerGameFolder ? Path.Combine(settings.Folder, source) : settings.Folder;
-            string ext = settings.Jpeg ? "jpg" : "png";
-            string file = Path.Combine(folder,
-                string.Format("{0}_{1:yyyy-MM-dd_HH-mm-ss-fff}.{2}", source, DateTime.Now, ext));
             bool jpeg = settings.Jpeg;
-
-            // 인코딩/저장은 게임이 끊기지 않도록 백그라운드에서
-            Task.Factory.StartNew(delegate
-            {
-                Exception error = null;
-                try
+            string name = string.Format("{0}_{1:yyyy-MM-dd_HH-mm-ss-fff}.{2}", source, DateTime.Now, jpeg ? "jpg" : "png");
+            SaveInBackground(source, name,
+                delegate { return delegate(string path) { ImageSaver.Save(shot, path, jpeg); }; },
+                delegate(string file, Exception error)
                 {
-                    Directory.CreateDirectory(folder);
-                    ImageSaver.Save(shot, file, jpeg);
-                }
-                catch (Exception ex) { error = ex; }
-                finally { shot.Dispose(); }
-
-                try
-                {
-                    invoker.BeginInvoke((MethodInvoker)delegate
-                    {
-                        if (exiting) return;
-                        if (error != null) { ShowError("저장 실패: " + error.Message); return; }
-                        lastFile = file;
-                        sessionCount++;
-                        UpdateTooltip();
-                        if (Config.Notify)
-                            ShowBalloon(1500, "캡처 저장됨", Path.GetFileName(file), ToolTipIcon.None,
-                                delegate { RevealFile(file); });
-                    });
-                }
-                catch (InvalidOperationException) { } // 종료 중
-            });
+                    shot.Dispose();
+                    if (exiting) return;
+                    if (error != null) { ShowError("저장 실패: " + error.Message); return; }
+                    UpdateTooltip();
+                    if (Config.Notify)
+                        ShowBalloon(1500, "캡처 저장됨", Path.GetFileName(file), ToolTipIcon.None,
+                            delegate { RevealFile(file); });
+                });
         }
 
         internal void PlayShutter()
@@ -382,9 +567,11 @@ namespace InsertCapture
 
         private void UpdateTooltip()
         {
-            string text = (Elevation.IsSelf ? "Insert 캡처(관리자)" : "Insert 캡처") + (sessionCount == 0
+            string text = (Elevation.IsSelf ? "Insert 캡처(관리자)" : "Insert 캡처") + (highlightsSaving > 0
+                ? " - 하이라이트 저장 중…"
+                : sessionCount == 0
                 ? " - " + Config.Hotkey + " 키로 캡처"
-                : " - 이번에 " + sessionCount + "장 저장함");
+                : " - 이번에 " + sessionCount + "개 저장함");
             tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
         }
 
@@ -411,15 +598,20 @@ namespace InsertCapture
             try
             {
                 Directory.CreateDirectory(Config.Folder);
-                Shell("explorer.exe", "\"" + Config.Folder + "\"");
+                Shell(ExplorerPath, "\"" + Config.Folder + "\"");
             }
             catch (Exception ex) { ShowError(ex.Message); }
         }
 
         private void RevealFile(string file)
         {
-            if (File.Exists(file)) Shell("explorer.exe", "/select,\"" + file + "\"");
+            if (File.Exists(file)) Shell(ExplorerPath, "/select,\"" + file + "\"");
             else OpenCaptureFolder();
+        }
+
+        private static string ExplorerPath
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"); }
         }
 
         private static void Shell(string target, string args)
@@ -427,7 +619,8 @@ namespace InsertCapture
             ProcessStartInfo psi = new ProcessStartInfo(target);
             if (args != null) psi.Arguments = args;
             psi.UseShellExecute = true;
-            Process.Start(psi);
+            try { Process.Start(psi); }
+            catch (Win32Exception) { } // 열 프로그램이 없음
         }
 
         private void ShowError(string message)
@@ -443,6 +636,9 @@ namespace InsertCapture
             if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.Close();
             if (hook != null) hook.Dispose();
             tray.Visible = false;
+            SystemEvents.DisplaySettingsChanged -= displayChanged;
+            if (recorder != null) { recorder.Dispose(); recorder = null; }
+            try { Task.WaitAll(saving.ToArray(), 15000); } catch { } // 저장하던 것은 마치고 끝낸다
             tray.Dispose();
             ExitThread();
         }
@@ -450,17 +646,30 @@ namespace InsertCapture
 
     // ───────────────────────────── 설정 창 ─────────────────────────────
     // 바꾸는 즉시 저장된다. 창을 닫아도 프로그램은 트레이에서 계속 실행된다.
+    // 왼쪽: 단축키, 스크린샷, 저장 / 오른쪽: 하이라이트, 실행 권한, 기타
     internal sealed class SettingsForm : Form
     {
         private static readonly Color Accent = Color.FromArgb(38, 132, 255);
         private static readonly Color Muted = Color.FromArgb(110, 110, 110);
 
+        private sealed class HotkeyRow
+        {
+            public string Name;
+            public TextBox Box;
+            public Button Change;
+            public Func<Hotkey> Get;
+            public Action<Hotkey> Apply;
+            public Hotkey Default;
+        }
+
         private readonly TrayApp app;
         private readonly TableLayoutPanel root;
+        private TableLayoutPanel column;
         private readonly CheckBox startupBox;
-        private readonly TextBox hotkeyBox;
-        private readonly Button changeKeyButton;
-        private bool recording;
+        private readonly List<HotkeyRow> hotkeyRows = new List<HotkeyRow>();
+        private HotkeyRow recordingRow;
+        private readonly Label highlightStatus;
+        private readonly System.Windows.Forms.Timer statusTimer;
         private bool loading = true;
 
         public SettingsForm(TrayApp app)
@@ -481,7 +690,7 @@ namespace InsertCapture
             Padding = new Padding(22, 16, 22, 16);
 
             root = new TableLayoutPanel();
-            root.ColumnCount = 1;
+            root.ColumnCount = 2;
             root.Dock = DockStyle.Fill;
             root.AutoSize = true;
             root.AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -492,57 +701,43 @@ namespace InsertCapture
             title.Font = new Font(Font.FontFamily, 14F, FontStyle.Bold);
             title.AutoSize = true;
             title.Margin = new Padding(0, 0, 0, 2);
-            Add(title);
-            Add(Note("게임 중에 단축키를 누르면 지금 화면을 저장합니다."));
+            AddWide(title);
+            Label subtitle = Note("게임 중에 단축키 하나로 스크린샷을 찍고, 방금 있었던 장면을 영상(하이라이트)으로 저장합니다.");
+            subtitle.MaximumSize = Size.Empty;
+            AddWide(subtitle);
 
-            // 단축키
+            TableLayoutPanel left = NewColumn(new Padding(0, 0, 28, 0));
+            TableLayoutPanel right = NewColumn(new Padding(0));
+            root.Controls.Add(left, 0, root.RowCount++);
+            root.Controls.Add(right, 1, root.RowCount - 1);
+
+            // ── 왼쪽 ──
+            column = left;
             Add(Section("단축키"));
-            TableLayoutPanel keyRow = new TableLayoutPanel();
-            keyRow.ColumnCount = 3;
-            keyRow.AutoSize = true;
-            keyRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            keyRow.Margin = new Padding(0);
-            hotkeyBox = new TextBox();
-            hotkeyBox.ReadOnly = true;
-            hotkeyBox.TabStop = false;
-            hotkeyBox.BackColor = SystemColors.Window;
-            hotkeyBox.Font = new Font(Font.FontFamily, 10F, FontStyle.Bold);
-            hotkeyBox.TextAlign = HorizontalAlignment.Center;
-            hotkeyBox.Width = 230;
-            hotkeyBox.Text = s.Hotkey.ToString();
-            hotkeyBox.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            hotkeyBox.Margin = new Padding(0, 1, 6, 0);
-            changeKeyButton = Btn("단축키 변경");
-            changeKeyButton.Click += delegate { ToggleRecording(); };
-            Button resetKey = Btn("기본값 (Insert)");
-            resetKey.Click += delegate
-            {
-                StopRecording();
-                app.ApplyHotkey(Hotkey.Default);
-                hotkeyBox.Text = Hotkey.Default.ToString();
-            };
-            keyRow.Controls.Add(hotkeyBox, 0, 0);
-            keyRow.Controls.Add(changeKeyButton, 1, 0);
-            keyRow.Controls.Add(resetKey, 2, 0);
-            Add(keyRow);
+            TableLayoutPanel keys = new TableLayoutPanel();
+            keys.ColumnCount = 4;
+            keys.AutoSize = true;
+            keys.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            keys.Margin = new Padding(0);
+            AddHotkeyRow(keys, "스크린샷", delegate { return app.Config.Hotkey; }, app.ApplyHotkey, Hotkey.Default);
+            AddHotkeyRow(keys, "하이라이트", delegate { return app.Config.HighlightHotkey; }, app.ApplyHighlightHotkey, Hotkey.DefaultHighlight);
+            Add(keys);
 
             CheckBox swallow = Check("단축키를 다른 프로그램에 전달하지 않기", s.SwallowKey);
             swallow.Margin = new Padding(0, 6, 0, 0);
             swallow.CheckedChanged += delegate { if (!loading) app.SetSwallowKey(swallow.Checked); };
             Add(swallow);
-            Label swallowNote = Note("PrintScreen·F12처럼 Windows나 다른 프로그램도 쓰는 키를 고를 때 켜세요.");
+            Label swallowNote = Note("PrintScreen·F12처럼 다른 프로그램도 쓰는 키를 고를 때 켜세요.");
             swallowNote.Margin = new Padding(18, 0, 0, 0);
             Add(swallowNote);
 
-            // 캡처 범위
-            Add(Section("캡처 범위"));
+            Add(Section("스크린샷 범위"));
             RadioButton rbWindow = Radio("게임 창만 (제목 표시줄·테두리 제외)", s.Mode == CaptureMode.ActiveWindow);
             RadioButton rbMonitor = Radio("게임이 떠 있는 모니터 전체", s.Mode == CaptureMode.Monitor);
             rbWindow.CheckedChanged += delegate { if (rbWindow.Checked) { s.Mode = CaptureMode.ActiveWindow; Changed(); } };
             rbMonitor.CheckedChanged += delegate { if (rbMonitor.Checked) { s.Mode = CaptureMode.Monitor; Changed(); } };
             Add(Group(FlowDirection.TopDown, rbWindow, rbMonitor));
 
-            // 저장
             Add(Section("저장"));
             RadioButton rbPng = Radio("PNG (원본 화질)", !s.Jpeg);
             RadioButton rbJpg = Radio("JPG (용량 작게)", s.Jpeg);
@@ -554,7 +749,7 @@ namespace InsertCapture
             perGame.CheckedChanged += delegate { s.PerGameFolder = perGame.Checked; Changed(); };
             Add(perGame);
 
-            Label folderLabel = Note("저장 폴더");
+            Label folderLabel = Note("저장 폴더 (스크린샷·하이라이트)");
             folderLabel.Margin = new Padding(0, 8, 0, 3);
             Add(folderLabel);
 
@@ -566,7 +761,7 @@ namespace InsertCapture
             TextBox folderBox = new TextBox();
             folderBox.ReadOnly = true;
             folderBox.BackColor = SystemColors.Window;
-            folderBox.Width = 300;
+            folderBox.Width = 290;
             folderBox.Text = s.Folder;
             folderBox.Anchor = AnchorStyles.Left | AnchorStyles.Right;
             folderBox.Margin = new Padding(0, 2, 6, 0);
@@ -579,7 +774,71 @@ namespace InsertCapture
             folderRow.Controls.Add(open, 2, 0);
             Add(folderRow);
 
-            // 권한
+            // ── 오른쪽 ──
+            column = right;
+            Add(Section("하이라이트"));
+            CheckBox highlightOn = Check("하이라이트 녹화 켜기", s.HighlightEnabled);
+            Add(highlightOn);
+            Label highlightNote = Note("백그라운드에서 계속 녹화하다가 단축키를 누르면 직전 30초와 이후 5초를 MP4로 저장합니다. 녹화하는 동안 CPU·GPU를 조금 더 씁니다.");
+            highlightNote.Margin = new Padding(18, 0, 0, 4);
+            Add(highlightNote);
+
+            RadioButton whenGaming = Radio("게임할 때만 (권장)", s.HighlightOnlyGames);
+            RadioButton whenAlways = Radio("항상", !s.HighlightOnlyGames);
+            Button gameList = Btn("창 모드 게임 등록...");
+            gameList.Margin = new Padding(0);
+            FlowLayoutPanel whenGroup = Group(FlowDirection.LeftToRight, whenGaming, whenAlways, gameList);
+            whenGroup.Margin = new Padding(15, 0, 0, 0);
+            Add(whenGroup);
+            Label whenNote = Note("전체 화면이나 테두리 없는 창은 자동으로 알아봅니다. 창 모드로 하는 게임만 등록하면 됩니다.");
+            whenNote.MaximumSize = new Size(385, 0);
+            whenNote.Margin = new Padding(18, 0, 0, 4);
+            Add(whenNote);
+            whenGaming.CheckedChanged += delegate
+            {
+                if (loading) return;
+                app.SetHighlightTargets(whenGaming.Checked, s.HighlightGames);
+                RefreshHighlightStatus();
+            };
+            gameList.Click += delegate
+            {
+                using (GameListForm f = new GameListForm(s.HighlightGames))
+                    if (f.ShowDialog(this) == DialogResult.OK) app.SetHighlightTargets(whenGaming.Checked, f.Names);
+            };
+
+            RadioButton fps30 = Radio("30fps", s.HighlightFps != 60);
+            RadioButton fps60 = Radio("60fps (용량 2배)", s.HighlightFps == 60);
+            FlowLayoutPanel fpsGroup = Group(FlowDirection.LeftToRight, fps30, fps60);
+            fpsGroup.Margin = new Padding(15, 0, 0, 0);
+            Add(fpsGroup);
+
+            RadioButton res1080 = Radio("1080p (권장)", !s.HighlightFullRes);
+            RadioButton resFull = Radio("원본 해상도 (GPU 더 사용)", s.HighlightFullRes);
+            FlowLayoutPanel resGroup = Group(FlowDirection.LeftToRight, res1080, resFull);
+            resGroup.Margin = new Padding(15, 0, 0, 0);
+            Add(resGroup);
+
+            CheckBox audioBox = Check("소리도 녹음 (컴퓨터에서 나는 모든 소리, 음성 채팅 포함)", s.HighlightAudio);
+            audioBox.Margin = new Padding(18, 2, 0, 2);
+            Add(audioBox);
+
+            highlightStatus = Note("");
+            highlightStatus.Margin = new Padding(18, 4, 0, 0);
+            Add(highlightStatus);
+
+            EventHandler highlightChanged = delegate
+            {
+                if (loading) return;
+                app.SetHighlight(highlightOn.Checked, fps60.Checked ? 60 : 30, resFull.Checked, audioBox.Checked);
+                whenGaming.Enabled = whenAlways.Enabled = gameList.Enabled = fps30.Enabled = fps60.Enabled = res1080.Enabled = resFull.Enabled = audioBox.Enabled = highlightOn.Checked;
+                RefreshHighlightStatus();
+            };
+            highlightOn.CheckedChanged += highlightChanged;
+            fps60.CheckedChanged += highlightChanged;
+            resFull.CheckedChanged += highlightChanged;
+            audioBox.CheckedChanged += highlightChanged;
+            whenGaming.Enabled = whenAlways.Enabled = gameList.Enabled = fps30.Enabled = fps60.Enabled = res1080.Enabled = resFull.Enabled = audioBox.Enabled = s.HighlightEnabled;
+
             Add(Section("실행 권한"));
             if (Elevation.IsSelf)
             {
@@ -587,7 +846,7 @@ namespace InsertCapture
             }
             else
             {
-                Label warn = Note("일반 권한으로 실행 중입니다. 관리자 권한으로 실행된 게임\n(온라인 게임 런처로 켠 게임 등)에서는 단축키를 받을 수 없습니다.");
+                Label warn = Note("일반 권한으로 실행 중입니다. 관리자 권한으로 실행된 게임(온라인 게임 런처로 켠 게임 등)에서는 단축키를 받을 수 없습니다.");
                 warn.ForeColor = Color.FromArgb(190, 90, 0);
                 Add(warn);
                 Button admin = Btn("관리자 권한으로 다시 실행");
@@ -599,9 +858,8 @@ namespace InsertCapture
                 Add(admin);
             }
 
-            // 기타
             Add(Section("기타"));
-            CheckBox sound = Check("셔터 소리", s.Sound);
+            CheckBox sound = Check("셔터 소리 (하이라이트는 '삑' 소리)", s.Sound);
             sound.CheckedChanged += delegate { s.Sound = sound.Checked; Changed(); if (sound.Checked) app.PlayShutter(); };
             Add(sound);
 
@@ -615,11 +873,11 @@ namespace InsertCapture
             startupBox.CheckedChanged += delegate { ToggleStartup(); };
             Add(startupBox);
 
+            // ── 아래 ──
             Label hint = Note("이 창을 닫아도 작업 표시줄의 숨겨진 아이콘(^)에서 계속 실행됩니다.");
             hint.Margin = new Padding(0, 18, 0, 10);
-            Add(hint);
+            AddWide(hint);
 
-            // 하단 버튼
             TableLayoutPanel bottom = new TableLayoutPanel();
             bottom.ColumnCount = 2;
             bottom.Dock = DockStyle.Fill;
@@ -639,12 +897,18 @@ namespace InsertCapture
             close.Click += delegate { Close(); };
             bottom.Controls.Add(exit, 0, 0);
             bottom.Controls.Add(close, 1, 0);
-            Add(bottom);
+            AddWide(bottom);
 
             AcceptButton = close;
             CancelButton = close;
             ResumeLayout(true);
             loading = false;
+
+            RefreshHighlightStatus();
+            statusTimer = new System.Windows.Forms.Timer();
+            statusTimer.Interval = 1000;
+            statusTimer.Tick += delegate { RefreshHighlightStatus(); };
+            statusTimer.Start();
         }
 
         protected override void OnLoad(EventArgs e)
@@ -654,57 +918,136 @@ namespace InsertCapture
             ClientSize = new Size(pref.Width + Padding.Horizontal, pref.Height + Padding.Vertical);
         }
 
-        // ── 단축키 입력 받기: 다음에 누르는 키(조합 포함)를 전역 훅으로 가로채 새 단축키로 쓴다
-        private void ToggleRecording()
+        protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            if (recording) { StopRecording(); return; }
+            statusTimer.Stop();
+            statusTimer.Dispose();
+            if (recordingRow != null && app.Hook != null) app.Hook.CancelRecord();
+            base.OnFormClosed(e);
+        }
+
+        // 새 단축키를 기다리다가 다른 창으로 가면 취소한다. 안 그러면 거기서 누른 키가 단축키가 된다
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            StopRecording();
+        }
+
+        private void RefreshHighlightStatus()
+        {
+            highlightStatus.Text = "상태: " + app.HighlightStatus;
+        }
+
+        // ── 단축키 입력 받기: 다음에 누르는 키(조합 포함)를 전역 훅으로 가로채 새 단축키로 쓴다
+
+        private void AddHotkeyRow(TableLayoutPanel table, string name, Func<Hotkey> get, Action<Hotkey> apply, Hotkey def)
+        {
+            HotkeyRow row = new HotkeyRow();
+            row.Name = name;
+            row.Get = get;
+            row.Apply = apply;
+            row.Default = def;
+
+            Label label = new Label();
+            label.Text = name;
+            label.AutoSize = true;
+            label.Anchor = AnchorStyles.Left;
+            label.Margin = new Padding(0, 0, 8, 0);
+
+            row.Box = new TextBox();
+            row.Box.ReadOnly = true;
+            row.Box.TabStop = false;
+            row.Box.BackColor = SystemColors.Window;
+            row.Box.Font = new Font(Font.FontFamily, 10F, FontStyle.Bold);
+            row.Box.TextAlign = HorizontalAlignment.Center;
+            row.Box.Width = 190;
+            row.Box.Text = get().ToString();
+            row.Box.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            row.Box.Margin = new Padding(0, 3, 6, 3);
+
+            row.Change = Btn("변경");
+            row.Change.Margin = new Padding(0, 2, 4, 2);
+            row.Change.Click += delegate { ToggleRecording(row); };
+
+            Button reset = Btn("기본값");
+            reset.Margin = new Padding(0, 2, 0, 2);
+            reset.Click += delegate
+            {
+                StopRecording();
+                if (Conflicts(row, row.Default)) return;
+                row.Apply(row.Default);
+                row.Box.Text = row.Default.ToString();
+            };
+
+            int r = table.RowCount++;
+            table.Controls.Add(label, 0, r);
+            table.Controls.Add(row.Box, 1, r);
+            table.Controls.Add(row.Change, 2, r);
+            table.Controls.Add(reset, 3, r);
+            hotkeyRows.Add(row);
+        }
+
+        private void ToggleRecording(HotkeyRow row)
+        {
+            bool sameRow = recordingRow == row;
+            StopRecording();
+            if (sameRow) return;
             KeyboardHook hook = app.Hook;
             if (hook == null) return;
 
-            recording = true;
-            hotkeyBox.Text = "새 키를 누르세요… (Esc: 취소)";
-            hotkeyBox.ForeColor = Accent;
-            changeKeyButton.Text = "취소";
+            recordingRow = row;
+            row.Box.Text = "새 키를 누르세요… (Esc: 취소)";
+            row.Box.ForeColor = Accent;
+            row.Change.Text = "취소";
             hook.RecordNext(delegate(Hotkey key)
             {
-                try { BeginInvoke((MethodInvoker)delegate { OnKeyRecorded(key); }); }
+                try { BeginInvoke((MethodInvoker)delegate { OnKeyRecorded(row, key); }); }
                 catch (InvalidOperationException) { } // 창이 이미 닫힘
             });
         }
 
         private void StopRecording()
         {
+            if (recordingRow == null) return;
             if (app.Hook != null) app.Hook.CancelRecord();
-            recording = false;
-            changeKeyButton.Text = "단축키 변경";
-            hotkeyBox.ForeColor = SystemColors.WindowText;
-            hotkeyBox.Text = app.Config.Hotkey.ToString();
+            HotkeyRow row = recordingRow;
+            recordingRow = null;
+            row.Change.Text = "변경";
+            row.Box.ForeColor = SystemColors.WindowText;
+            row.Box.Text = row.Get().ToString();
         }
 
-        private void OnKeyRecorded(Hotkey key)
+        private void OnKeyRecorded(HotkeyRow row, Hotkey key)
         {
-            if (!recording || IsDisposed) return;
+            if (recordingRow != row || IsDisposed) return;
             StopRecording();
 
             if (key.Vk == Native.VK_ESCAPE || !key.IsValid) return; // 취소
+            if (Conflicts(row, key)) return;
 
             if (KeyNames.IsRisky(key))
             {
                 DialogResult answer = MessageBox.Show(this,
-                    "'" + key + "' 키는 게임 중에 자주 누르는 키라 원하지 않을 때 캡처될 수 있습니다.\n" +
+                    "'" + key + "' 키는 게임 중에 자주 누르는 키라 원하지 않을 때 저장될 수 있습니다.\n" +
                     "Ctrl, Shift, Alt와 함께 누르는 조합을 추천합니다.\n\n그래도 이 키로 바꿀까요?",
                     "Insert 캡처", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                 if (answer != DialogResult.Yes) return;
             }
 
-            app.ApplyHotkey(key);
-            hotkeyBox.Text = key.ToString();
+            row.Apply(key);
+            row.Box.Text = key.ToString();
         }
 
-        protected override void OnFormClosed(FormClosedEventArgs e)
+        private bool Conflicts(HotkeyRow row, Hotkey key)
         {
-            if (recording && app.Hook != null) app.Hook.CancelRecord();
-            base.OnFormClosed(e);
+            foreach (HotkeyRow other in hotkeyRows)
+            {
+                if (other == row || !other.Get().Equals(key)) continue;
+                MessageBox.Show(this, "'" + key + "' 키는 이미 " + other.Name + " 단축키로 쓰고 있습니다.", "Insert 캡처",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return true;
+            }
+            return false;
         }
 
         private void ToggleStartup()
@@ -729,9 +1072,28 @@ namespace InsertCapture
             if (!loading) app.SaveConfig();
         }
 
+        // ── 배치 도우미
+
+        private static TableLayoutPanel NewColumn(Padding margin)
+        {
+            TableLayoutPanel p = new TableLayoutPanel();
+            p.ColumnCount = 1;
+            p.AutoSize = true;
+            p.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            p.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            p.Margin = margin;
+            return p;
+        }
+
         private void Add(Control c)
         {
-            root.Controls.Add(c);
+            column.Controls.Add(c);
+        }
+
+        private void AddWide(Control c)
+        {
+            root.Controls.Add(c, 0, root.RowCount++);
+            root.SetColumnSpan(c, 2);
         }
 
         private Label Section(string text)
@@ -750,6 +1112,7 @@ namespace InsertCapture
             Label l = new Label();
             l.Text = text;
             l.AutoSize = true;
+            l.MaximumSize = new Size(400, 0); // 길면 줄바꿈
             l.ForeColor = Muted;
             l.Margin = new Padding(0, 0, 0, 0);
             return l;
@@ -800,6 +1163,139 @@ namespace InsertCapture
         }
     }
 
+    // 창 모드로 하는 게임 목록. 지금 실행 중인 프로그램에서 고른다.
+    internal sealed class GameListForm : Form
+    {
+        private readonly ListBox list = new ListBox();
+
+        public string[] Names
+        {
+            get
+            {
+                List<string> names = new List<string>();
+                foreach (object o in list.Items) names.Add((string)o);
+                return names.ToArray();
+            }
+        }
+
+        public GameListForm(string[] names)
+        {
+            SuspendLayout();
+            Text = "창 모드 게임 등록";
+            Font = new Font("맑은 고딕", 9F);
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = SystemColors.Window;
+            ClientSize = new Size(380, 262);
+
+            Label note = new Label();
+            note.Text = "여기 있는 프로그램은 창 모드여도 앞에 있으면 녹화합니다.";
+            note.SetBounds(16, 14, 348, 20);
+            list.SetBounds(16, 40, 348, 160);
+            list.IntegralHeight = false;
+            list.Items.AddRange(names);
+
+            Button add = Make("추가...", 16, 110);
+            Button remove = Make("삭제", 132, 70);
+            Button ok = Make("확인", 218, 70);
+            Button cancel = Make("취소", 294, 70);
+            ok.DialogResult = DialogResult.OK;
+            cancel.DialogResult = DialogResult.Cancel;
+            AcceptButton = ok;
+            CancelButton = cancel;
+            remove.Enabled = false;
+            list.SelectedIndexChanged += delegate { remove.Enabled = list.SelectedIndex >= 0; };
+            remove.Click += delegate { if (list.SelectedIndex >= 0) list.Items.RemoveAt(list.SelectedIndex); };
+            add.Click += delegate { ShowRunningPrograms(add); };
+            Controls.AddRange(new Control[] { note, list, add, remove, ok, cancel });
+            ResumeLayout(true);
+        }
+
+        private static Button Make(string text, int x, int width)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.SetBounds(x, 216, width, 30);
+            b.UseVisualStyleBackColor = true;
+            return b;
+        }
+
+        private void ShowRunningPrograms(Control anchor)
+        {
+            SortedDictionary<string, string> found = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            int self = Process.GetCurrentProcess().Id;
+            foreach (Process p in Process.GetProcesses())
+            {
+                using (p)
+                {
+                    try
+                    {
+                        if (p.Id == self || p.MainWindowHandle == IntPtr.Zero || p.MainWindowTitle.Length == 0) continue;
+                        if (!GameWindow.IsRegistered(p.ProcessName, Names)) found[p.ProcessName] = p.MainWindowTitle;
+                    }
+                    catch { } // 방금 종료된 프로그램
+                }
+            }
+
+            ContextMenuStrip menu = new ContextMenuStrip();
+            foreach (KeyValuePair<string, string> f in found)
+            {
+                string name = f.Key;
+                string title = f.Value.Length > 40 ? f.Value.Substring(0, 40) + "…" : f.Value;
+                menu.Items.Add((name + "  ·  " + title).Replace("&", "&&"), null, delegate { list.Items.Add(name); });
+            }
+            if (found.Count == 0) menu.Items.Add("추가할 프로그램이 없습니다").Enabled = false;
+            menu.Show(anchor, new Point(0, anchor.Height));
+        }
+    }
+
+    // ───────────────────────────── 파일 저장 ─────────────────────────────
+    internal static class FileSaver
+    {
+        // root\sub\name에 저장하고 실제 경로를 돌려준다. root를 쓸 수 없으면(빠진 외장 드라이브, 꽉 찬 디스크 등) fallbackRoot에 저장한다.
+        public static string Save(string root, string fallbackRoot, string sub, string name, Action<string> write, out bool usedFallback)
+        {
+            usedFallback = false;
+            try { return SaveIn(Path.Combine(root, sub), name, write); }
+            catch (Exception ex)
+            {
+                if (string.Equals(root.TrimEnd('\\'), fallbackRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) throw;
+                DebugLog.Write("cannot save in the chosen folder: " + ex.Message.Trim());
+            }
+            string file = SaveIn(Path.Combine(fallbackRoot, sub), name, write);
+            usedFallback = true;
+            return file;
+        }
+
+        // 임시 이름으로 다 쓴 다음 이름을 바꾼다. 쓰다가 실패해도 이미 있는 파일은 건드리지 않는다.
+        private static string SaveIn(string folder, string name, Action<string> write)
+        {
+            Directory.CreateDirectory(folder);
+            string temp = Path.Combine(folder, "~" + Guid.NewGuid().ToString("N") + Path.GetExtension(name));
+            try
+            {
+                write(temp);
+                for (int i = 1; ; i++)
+                {
+                    string target = Path.Combine(folder, i == 1 ? name
+                        : Path.GetFileNameWithoutExtension(name) + " (" + i + ")" + Path.GetExtension(name));
+                    if (File.Exists(target)) continue;
+                    try { File.Move(temp, target); return target; }
+                    catch (IOException) { if (!File.Exists(target)) throw; } // 그 사이 같은 이름이 생김
+                }
+            }
+            catch
+            {
+                try { File.Delete(temp); } catch { }
+                throw;
+            }
+        }
+    }
+
     // ───────────────────────────── 화면 캡처 ─────────────────────────────
     internal static class ScreenGrabber
     {
@@ -846,7 +1342,14 @@ namespace InsertCapture
             return new Rectangle(pt.X, pt.Y, rc.Right - rc.Left, rc.Bottom - rc.Top);
         }
 
-        private static bool IsShellWindow(IntPtr hwnd)
+        // 지금 앞에 있는 프로그램 이름 (파일·폴더 이름용)
+        internal static string CurrentSourceName()
+        {
+            IntPtr hwnd = Native.GetForegroundWindow();
+            return hwnd == IntPtr.Zero || IsShellWindow(hwnd) ? "Desktop" : GetSourceName(hwnd);
+        }
+
+        internal static bool IsShellWindow(IntPtr hwnd)
         {
             if (hwnd == Native.GetShellWindow() || hwnd == Native.GetDesktopWindow()) return true;
             System.Text.StringBuilder sb = new System.Text.StringBuilder(64);
@@ -929,8 +1432,20 @@ namespace InsertCapture
         }
 
         public static Hotkey Default { get { return new Hotkey(Native.VK_INSERT, HotkeyMods.None); } }
+        public static Hotkey DefaultHighlight { get { return new Hotkey(Native.VK_INSERT, HotkeyMods.Alt); } }
+        public static Hotkey None { get { return new Hotkey(0, HotkeyMods.None); } }
 
         public bool IsValid { get { return Vk > 0 && Vk < 0xFF && !KeyNames.IsModifier(Vk) && Vk != Native.VK_ESCAPE; } }
+
+        // Windows가 쓰는 조합(창 전환 등). 단축키로 받지 않는다
+        public bool IsSystemCombo
+        {
+            get
+            {
+                if ((Mods & HotkeyMods.Alt) != 0 && (Vk == 0x09 || Vk == 0x73)) return true; // Alt+Tab, Alt+F4
+                return (Mods & HotkeyMods.Win) != 0 && (Vk == 0x09 || Vk == 0x4C || Vk == 0x44); // Win+Tab, L, D
+            }
+        }
 
         public bool Equals(Hotkey other) { return Vk == other.Vk && Mods == other.Mods; }
 
@@ -1010,19 +1525,32 @@ namespace InsertCapture
     // 기본은 키 입력을 그대로 전달하고, Swallow를 켜면 단축키를 다른 프로그램에 넘기지 않는다.
     internal sealed class KeyboardHook : IDisposable
     {
-        public event EventHandler Pressed;
+        private const uint RenewInterval = 5000; // ms
 
-        public Hotkey Key = Hotkey.Default;
-        public bool Swallow;
+        public event EventHandler Pressed;          // 스크린샷
+        public event EventHandler HighlightPressed; // 하이라이트
+
+        private readonly object sync = new object(); // 설정은 UI 스레드에서, 키는 훅 스레드에서 들어온다
+        private Hotkey key = Hotkey.Default, highlightKey = Hotkey.None;
+        private bool swallow;
+
+        public Hotkey Key { get { lock (sync) return key; } set { lock (sync) key = value; } }
+        public Hotkey HighlightKey { get { lock (sync) return highlightKey; } set { lock (sync) highlightKey = value; } }
+        public bool Swallow { get { lock (sync) return swallow; } set { lock (sync) swallow = value; } }
 
         private readonly Native.LowLevelKeyboardProc proc; // GC 방지용으로 참조 유지
         private IntPtr hookHandle;
-        private bool isDown;
+        private Thread thread;
+        private uint threadId;
+        private readonly Dictionary<int, int> downKeys = new Dictionary<int, int>(); // 눌려 있는 단축키 → 마지막으로 눌림 신호가 온 시각(ms)
+        private readonly HashSet<int> heldAtRecord = new HashSet<int>();
         private int swallowUpVk;
         private Action<Hotkey> recordCallback;
 
-        // 지금 눌려 있는 조합키를 읽는 방법 (테스트에서 바꿔 끼울 수 있게)
+        // 지금 눌려 있는 키를 읽는 방법과 시계 (테스트에서 바꿔 끼울 수 있게)
         internal Func<HotkeyMods> ModsProvider = ReadModsFromSystem;
+        internal Func<int, bool> HeldProvider = IsHeld;
+        internal Func<int> TickProvider = delegate { return Environment.TickCount; };
 
         public KeyboardHook() : this(true) { }
 
@@ -1031,22 +1559,59 @@ namespace InsertCapture
         {
             proc = Callback;
             if (!install) return;
-            hookHandle = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, proc, Native.GetModuleHandle(null), 0);
-            if (hookHandle == IntPtr.Zero)
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            // 전용 스레드에서 받는다. 캡처나 설정 창 때문에 UI가 잠깐 멈춰도 PC 전체의 키 입력이 늦어지지 않는다.
+            int error = 0;
+            ManualResetEvent ready = new ManualResetEvent(false);
+            thread = new Thread(delegate()
+            {
+                threadId = Native.GetCurrentThreadId();
+                hookHandle = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, proc, Native.GetModuleHandle(null), 0);
+                if (hookHandle == IntPtr.Zero) error = Marshal.GetLastWin32Error();
+                Native.MSG msg;
+                Native.PeekMessage(out msg, IntPtr.Zero, 0, 0, 0); // 메시지 큐 만들기 (Dispose의 종료 신호를 받게)
+                ready.Set();
+                if (hookHandle == IntPtr.Zero) return;
+                Native.SetTimer(IntPtr.Zero, IntPtr.Zero, RenewInterval, IntPtr.Zero);
+                while (Native.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                    if (msg.Message == 0x0113 /* WM_TIMER */) Renew();
+                Native.UnhookWindowsHookEx(hookHandle);
+            });
+            thread.IsBackground = true;
+            thread.Name = "Keyboard hook";
+            thread.Priority = ThreadPriority.Highest;
+            thread.Start();
+            ready.WaitOne();
+            if (hookHandle == IntPtr.Zero) throw new Win32Exception(error);
         }
 
-        public bool IsRecording { get { return recordCallback != null; } }
+        // PC가 버벅여 훅의 응답이 늦으면 Windows가 알리지 않고 훅을 떼어 버린다. 떼였는지 알 방법이 없어서 주기적으로 새로 건다.
+        // 훅 스레드에서만 부른다. 이 안에서는 키가 들어오지 않으므로 잠깐 둘 다 걸려 있어도 두 번 처리되지 않는다.
+        private void Renew()
+        {
+            IntPtr fresh = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, proc, Native.GetModuleHandle(null), 0);
+            if (fresh == IntPtr.Zero) return; // 다음에 다시
+            if (!Native.UnhookWindowsHookEx(hookHandle)) DebugLog.Write("keyboard hook was removed by Windows; installed again");
+            hookHandle = fresh;
+        }
 
         // 다음에 누르는 키(조합키 포함)를 새 단축키로 받는다. 그 키는 다른 프로그램에 전달되지 않는다.
+        // Alt+Tab처럼 Windows가 쓰는 조합이면 그대로 통과시키고 Hotkey.None을 돌려준다(취소).
         public void RecordNext(Action<Hotkey> callback)
         {
-            recordCallback = callback;
+            lock (sync)
+            {
+                heldAtRecord.Clear(); // "변경" 단추를 누르는 데 쓴 키는 떼었다가 다시 눌러야 받는다
+                foreach (int vk in new[] { 0x0D, 0x20 }) if (HeldProvider(vk)) heldAtRecord.Add(vk);
+                recordCallback = callback;
+            }
         }
+
+        public bool IsRecording { get { lock (sync) return recordCallback != null; } }
 
         public void CancelRecord()
         {
-            recordCallback = null;
+            lock (sync) recordCallback = null;
         }
 
         private IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -1065,61 +1630,65 @@ namespace InsertCapture
         {
             bool down = msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN;
             bool up = msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP;
-
-            if (recordCallback != null && !KeyNames.IsModifier(vkCode))
+            lock (sync)
             {
-                if (down)
+                if (up) heldAtRecord.Remove(vkCode);
+                if (down && recordCallback != null && !KeyNames.IsModifier(vkCode))
                 {
+                    if (heldAtRecord.Contains(vkCode)) return false;
                     Action<Hotkey> cb = recordCallback;
                     recordCallback = null;
-                    swallowUpVk = vkCode;
-                    cb(new Hotkey(vkCode, ModsProvider()));
-                }
-                return true;
-            }
-
-            if (vkCode == Key.Vk)
-            {
-                if (down)
-                {
-                    bool matched = Matches();
-                    if (!isDown) // 꾹 누르고 있을 때 연사되지 않게
+                    Hotkey pressed = new Hotkey(vkCode, ModsProvider());
+                    if (pressed.IsSystemCombo)
                     {
-                        isDown = true;
-                        if (matched)
+                        cb(Hotkey.None);
+                        return false;
+                    }
+                    swallowUpVk = vkCode;
+                    cb(pressed);
+                    return true;
+                }
+
+                if (vkCode == key.Vk || vkCode == highlightKey.Vk)
+                {
+                    if (down)
+                    {
+                        EventHandler matched = Resolve(vkCode);
+                        // 꾹 누르고 있을 때 연사되지 않게. 단, 눌림 신호가 1초 넘게 끊겼으면 뗀 신호를 놓친 것으로 보고 새로 누른 것으로 친다
+                        int now = TickProvider(), last;
+                        bool held = downKeys.TryGetValue(vkCode, out last) && unchecked(now - last) <= 1000;
+                        downKeys[vkCode] = now;
+                        if (!held && matched != null) matched(this, EventArgs.Empty);
+                        if (matched != null && swallow)
                         {
-                            EventHandler h = Pressed;
-                            if (h != null) h(this, EventArgs.Empty);
+                            swallowUpVk = vkCode;
+                            return true;
                         }
                     }
-                    if (matched && Swallow)
-                    {
-                        swallowUpVk = vkCode;
-                        return true;
-                    }
+                    else if (up) downKeys.Remove(vkCode);
                 }
-                else if (up)
-                {
-                    isDown = false;
-                }
-            }
 
-            if (up && swallowUpVk == vkCode)
-            {
-                swallowUpVk = 0;
-                return true;
+                if (up && swallowUpVk == vkCode)
+                {
+                    swallowUpVk = 0;
+                    return true;
+                }
+                return false;
             }
-            return false;
         }
 
-        private bool Matches()
+        // 지금 누른 키에 맞는 단축키의 이벤트(없으면 null).
+        // 조합까지 정확히 맞는 쪽이 먼저다: 스크린샷 Insert + 하이라이트 Alt+Insert일 때 Alt+Insert는 하이라이트만.
+        private EventHandler Resolve(int vk)
         {
             HotkeyMods held = ModsProvider();
+            if (key.Vk == vk && key.Mods == held) return Pressed;
+            if (highlightKey.Vk == vk && highlightKey.Mods == held) return HighlightPressed;
             // 단일 키: Shift·Alt는 눌려 있어도 허용(달리기 등), Ctrl·Win 조합(복사 등)은 무시
-            if (Key.Mods == HotkeyMods.None)
-                return (held & (HotkeyMods.Ctrl | HotkeyMods.Win)) == 0;
-            // 조합키: 정확히 일치할 때만
-            return held == Key.Mods;
+            bool loose = (held & (HotkeyMods.Ctrl | HotkeyMods.Win)) == 0;
+            if (loose && key.Vk == vk && key.Mods == HotkeyMods.None) return Pressed;
+            if (loose && highlightKey.Vk == vk && highlightKey.Mods == HotkeyMods.None) return HighlightPressed;
+            return null;
         }
 
         private static HotkeyMods ReadModsFromSystem()
@@ -1139,11 +1708,10 @@ namespace InsertCapture
 
         public void Dispose()
         {
-            if (hookHandle != IntPtr.Zero)
-            {
-                Native.UnhookWindowsHookEx(hookHandle);
-                hookHandle = IntPtr.Zero;
-            }
+            if (thread == null) return;
+            Native.PostThreadMessage(threadId, 0x0012 /* WM_QUIT */, IntPtr.Zero, IntPtr.Zero);
+            thread.Join(1000);
+            thread = null;
         }
     }
 
@@ -1160,6 +1728,13 @@ namespace InsertCapture
         public string Folder = DefaultFolder;
         public Hotkey Hotkey = Hotkey.Default;
         public bool SwallowKey = false;
+        public bool HighlightEnabled = true;
+        public Hotkey HighlightHotkey = Hotkey.DefaultHighlight;
+        public int HighlightFps = 30;
+        public bool HighlightAudio = true;
+        public bool HighlightFullRes = false; // false: 1080p로 줄여서 녹화
+        public bool HighlightOnlyGames = true;
+        public string[] HighlightGames = new string[0]; // 창 모드로 하는 게임(프로세스 이름)
 
         public static string DefaultFolder
         {
@@ -1188,6 +1763,14 @@ namespace InsertCapture
                         Hotkey hk = new Hotkey(ReadInt(k, "HotkeyVk", Native.VK_INSERT), (HotkeyMods)(ReadInt(k, "HotkeyMods", 0) & 0xF));
                         if (hk.IsValid) s.Hotkey = hk;
                         s.SwallowKey = ReadInt(k, "SwallowKey", 0) != 0;
+                        s.HighlightEnabled = ReadInt(k, "HighlightEnabled", 1) != 0;
+                        Hotkey hl = new Hotkey(ReadInt(k, "HighlightVk", Native.VK_INSERT), (HotkeyMods)(ReadInt(k, "HighlightMods", (int)HotkeyMods.Alt) & 0xF));
+                        s.HighlightHotkey = PickHighlightKey(hl, s.Hotkey);
+                        s.HighlightFps = ReadInt(k, "HighlightFps", 30) == 60 ? 60 : 30;
+                        s.HighlightAudio = ReadInt(k, "HighlightAudio", 1) != 0;
+                        s.HighlightFullRes = ReadInt(k, "HighlightFullRes", 0) != 0;
+                        s.HighlightOnlyGames = ReadInt(k, "HighlightOnlyGames", 1) != 0;
+                        s.HighlightGames = k.GetValue("HighlightGames") as string[] ?? new string[0];
                     }
                 }
             }
@@ -1210,9 +1793,25 @@ namespace InsertCapture
                     k.SetValue("HotkeyVk", Hotkey.Vk, RegistryValueKind.DWord);
                     k.SetValue("HotkeyMods", (int)Hotkey.Mods, RegistryValueKind.DWord);
                     k.SetValue("SwallowKey", SwallowKey ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("HighlightEnabled", HighlightEnabled ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("HighlightVk", HighlightHotkey.Vk, RegistryValueKind.DWord);
+                    k.SetValue("HighlightMods", (int)HighlightHotkey.Mods, RegistryValueKind.DWord);
+                    k.SetValue("HighlightFps", HighlightFps, RegistryValueKind.DWord);
+                    k.SetValue("HighlightAudio", HighlightAudio ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("HighlightFullRes", HighlightFullRes ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("HighlightOnlyGames", HighlightOnlyGames ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("HighlightGames", HighlightGames, RegistryValueKind.MultiString);
                 }
             }
             catch { }
+        }
+
+        // 하이라이트 단축키가 스크린샷과 겹치면(1.2에서 Alt+Insert를 스크린샷에 쓰던 경우 등) 겹치지 않는 기본값을 쓴다
+        internal static Hotkey PickHighlightKey(Hotkey saved, Hotkey screenshot)
+        {
+            if (saved.IsValid && !saved.Equals(screenshot)) return saved;
+            if (!Hotkey.DefaultHighlight.Equals(screenshot)) return Hotkey.DefaultHighlight;
+            return new Hotkey(Native.VK_INSERT, HotkeyMods.Ctrl | HotkeyMods.Shift);
         }
 
         private static int ReadInt(RegistryKey k, string name, int fallback)
@@ -1229,6 +1828,7 @@ namespace InsertCapture
         private const string TaskName = "InsertCapture";
         private const string FlagKey = @"Software\InsertCapture";
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const int TaskVersion = 2; // 2: 보통 우선순위로 실행 (1은 낮은 우선순위라 게임 중 녹화가 끊길 수 있었음)
 
         public static bool IsEnabled
         {
@@ -1236,13 +1836,37 @@ namespace InsertCapture
             {
                 using (RegistryKey k = Registry.CurrentUser.OpenSubKey(FlagKey))
                 {
-                    if (k != null && (k.GetValue("AutoStartTask") as int? ?? 0) == 1) return true;
+                    if (k != null && (k.GetValue("AutoStartTask") as int? ?? 0) == 1)
+                    {
+                        // exe를 옮겨서 등록된 파일이 없어졌으면 꺼진 것으로 보여 준다(다시 켜면 새 위치로 등록)
+                        string path = k.GetValue("AutoStartPath") as string;
+                        return path == null || File.Exists(path);
+                    }
                 }
                 using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey))
                 {
                     return k != null && k.GetValue(TaskName) != null; // 1.0 버전에서 켠 경우
                 }
             }
+        }
+
+        // 관리자 권한으로 켜졌을 때, 예전 방식이거나 exe 위치가 바뀐 등록을 조용히 고친다
+        public static void Repair()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(FlagKey))
+                {
+                    if (k == null || (k.GetValue("AutoStartTask") as int? ?? 0) != 1) return;
+                    string path = k.GetValue("AutoStartPath") as string;
+                    bool missing = path != null && !File.Exists(path);
+                    bool outdated = (k.GetValue("AutoStartVersion") as int? ?? 1) < TaskVersion
+                        && (path == null || string.Equals(path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase));
+                    if (!missing && !outdated) return;
+                }
+                Set(true);
+            }
+            catch (Exception ex) { DebugLog.Write("autostart repair: " + ex.Message); }
         }
 
         public static void Set(bool enabled)
@@ -1260,14 +1884,18 @@ namespace InsertCapture
             }
 
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(FlagKey))
+            {
                 k.SetValue("AutoStartTask", enabled ? 1 : 0, RegistryValueKind.DWord);
+                k.SetValue("AutoStartPath", Application.ExecutablePath, RegistryValueKind.String);
+                k.SetValue("AutoStartVersion", TaskVersion, RegistryValueKind.DWord);
+            }
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
                 if (k != null) k.DeleteValue(TaskName, false);
         }
 
         private static void RunSchtasks(string args, bool mustSucceed)
         {
-            ProcessStartInfo psi = new ProcessStartInfo("schtasks.exe", args);
+            ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args);
             if (Elevation.IsSelf)
             {
                 psi.UseShellExecute = false;
@@ -1291,7 +1919,7 @@ namespace InsertCapture
             }
         }
 
-        private static string BuildTaskXml()
+        internal static string BuildTaskXml()
         {
             string user = System.Security.SecurityElement.Escape(System.Security.Principal.WindowsIdentity.GetCurrent().Name);
             string exe = System.Security.SecurityElement.Escape(Application.ExecutablePath);
@@ -1306,7 +1934,7 @@ namespace InsertCapture
 "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
 "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
 "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
-"    <Priority>7</Priority>\r\n" +
+"    <Priority>4</Priority>\r\n" +
 "  </Settings>\r\n" +
 "  <Actions Context=\"Author\"><Exec><Command>" + exe + "</Command><Arguments>--autostart</Arguments></Exec></Actions>\r\n" +
 "</Task>\r\n";
@@ -1461,6 +2089,34 @@ namespace InsertCapture
 
     internal static class Shutter
     {
+        // 짧은 "삑" 소리들 (하이라이트 시작/완료 알림)
+        public static byte[] BuildTones(params int[] freqs)
+        {
+            const int rate = 22050;
+            int tone = rate * 8 / 100, gap = rate * 4 / 100;
+            int samples = freqs.Length * (tone + gap);
+            MemoryStream ms = new MemoryStream();
+            BinaryWriter w = new BinaryWriter(ms);
+            int dataLen = samples * 2;
+            w.Write(new[] { 'R', 'I', 'F', 'F' }); w.Write(36 + dataLen);
+            w.Write(new[] { 'W', 'A', 'V', 'E' });
+            w.Write(new[] { 'f', 'm', 't', ' ' }); w.Write(16);
+            w.Write((short)1); w.Write((short)1); w.Write(rate); w.Write(rate * 2);
+            w.Write((short)2); w.Write((short)16);
+            w.Write(new[] { 'd', 'a', 't', 'a' }); w.Write(dataLen);
+            foreach (int f in freqs)
+            {
+                for (int i = 0; i < tone; i++)
+                {
+                    double env = Math.Sin(Math.PI * i / tone); // 부드럽게 시작·끝
+                    w.Write((short)(Math.Sin(2 * Math.PI * f * i / rate) * env * 0.22 * 32767));
+                }
+                for (int i = 0; i < gap; i++) w.Write((short)0);
+            }
+            w.Flush();
+            return ms.ToArray();
+        }
+
         // 짧은 "찰칵" 소리를 메모리에서 합성 (외부 파일 불필요)
         public static byte[] BuildWav()
         {
@@ -1545,6 +2201,42 @@ namespace InsertCapture
 
         [DllImport("user32.dll")]
         public static extern bool AllowSetForegroundWindow(uint processId);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO { public int cbSize; public int Left, Top, Right, Bottom; public int WorkLeft, WorkTop, WorkRight, WorkBottom; public int Flags; }
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromWindow(IntPtr hwnd, int flags);
+        [DllImport("user32.dll")]
+        public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+        [DllImport("user32.dll")]
+        public static extern bool IsZoomed(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hwnd, int index);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG { public IntPtr Hwnd; public uint Message; public IntPtr WParam, LParam; public uint Time; public POINT Point; }
+
+        [DllImport("user32.dll")]
+        public static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
+        [DllImport("user32.dll")]
+        public static extern bool PeekMessage(out MSG msg, IntPtr hwnd, uint min, uint max, uint remove);
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint interval, IntPtr callback);
+        [DllImport("user32.dll")]
+        public static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+        [DllImport("winmm.dll")]
+        public static extern int timeBeginPeriod(int ms);
+        [DllImport("winmm.dll")]
+        public static extern int timeEndPeriod(int ms);
+        [DllImport("kernel32.dll", EntryPoint = "RtlZeroMemory")]
+        public static extern void ZeroMemory(IntPtr dest, UIntPtr size);
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")]
