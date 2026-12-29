@@ -19,6 +19,7 @@ namespace InsertCapture.Tests
             GpuRetriesWithBackoff(check);
             SavesWithoutLosingFiles(check);
             HighlightKeyDoesNotCollide(check);
+            TellsSingleFromDoublePress(check);
 
             check(GameWindow.IsRegistered("mygame", new[] { "Other", "MyGame" }), "게임 등록: 대소문자 구분 없이 찾음");
             check(!GameWindow.IsRegistered("mygame2", new[] { "MyGame" }), "게임 등록: 이름이 정확히 같아야 함");
@@ -110,6 +111,18 @@ namespace InsertCapture.Tests
                 check(fallback && file == Path.Combine(good, "game", "b.png") && File.Exists(file), "저장: 폴더를 쓸 수 없으면 기본 폴더에 저장");
             }
             finally { Directory.Delete(dir, true); }
+        }
+
+        private static void TellsSingleFromDoublePress(Action<bool, string> check)
+        {
+            long ms = S / 1000;
+            DoublePress p = new DoublePress();
+            check(p.Press(10 * S) == PressKind.First && p.TakeSingle() == 10 * S && p.TakeSingle() == 0, "두 번 누르기: 한 번이면 처음 누른 시각으로 한 번만 저장");
+            check(p.Press(20 * S) == PressKind.First && p.Press(20 * S + 200 * ms) == PressKind.Double && p.TakeSingle() == 0, "두 번 누르기: 빠르게 두 번이면 저장하지 않고 켜기/끄기");
+            check(p.Press(20 * S + 400 * ms) == PressKind.Ignored && p.TakeSingle() == 0, "두 번 누르기: 이어서 세 번째는 무시");
+            check(p.Press(21 * S) == PressKind.First && p.Press(21 * S + 200 * ms) == PressKind.Double, "두 번 누르기: 잠시 뒤 다시 두 번 누르면 또 바뀜");
+            check(p.Press(30 * S) == PressKind.First && p.Expired(30 * S + 600 * ms) && p.TakeSingle() == 30 * S && p.Press(30 * S + 600 * ms) == PressKind.First,
+                "두 번 누르기: 천천히 두 번은 따로 누른 것으로 봄");
         }
 
         private static void HighlightKeyDoesNotCollide(Action<bool, string> check)

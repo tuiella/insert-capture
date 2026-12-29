@@ -20,7 +20,7 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Insert 캡처")]
 [assembly: System.Reflection.AssemblyProduct("Insert 캡처")]
-[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
 // Windows DLL은 System32에서만 찾는다. exe와 같은 폴더의 dxgi.dll(게임 그래픽 모드 등)을 잘못 불러오지 않게
 [assembly: System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
 
@@ -101,6 +101,39 @@ namespace InsertCapture
         Monitor = 1       // 게임이 떠 있는 모니터 전체
     }
 
+    internal enum PressKind { First, Double, Ignored }
+
+    // 단축키를 한 번 눌렀는지 빠르게 두 번 눌렀는지 가린다
+    internal sealed class DoublePress
+    {
+        public const long Window = 4 * Clock.Second / 10;
+        private long pending, ignoreUntil;
+
+        public PressKind Press(long now)
+        {
+            if (now < ignoreUntil) return PressKind.Ignored; // 세 번 눌렀을 때 켜자마자 저장하려 들지 않게
+            if (pending != 0 && now - pending <= Window)
+            {
+                pending = 0;
+                ignoreUntil = now + Window;
+                return PressKind.Double;
+            }
+            pending = now;
+            return PressKind.First;
+        }
+
+        // 두 번째 누름을 기다리던 시간이 지났는지
+        public bool Expired(long now) { return pending != 0 && now - pending > Window; }
+
+        // 한 번만 누른 것으로 확정하고 누른 시각을 돌려준다. 기다리던 것이 없으면 0
+        public long TakeSingle()
+        {
+            long time = pending;
+            pending = 0;
+            return time;
+        }
+    }
+
     // ───────────────────────────── 트레이 앱 ─────────────────────────────
     internal sealed class TrayApp : ApplicationContext
     {
@@ -114,10 +147,12 @@ namespace InsertCapture
         private readonly NotifyIcon tray;
         private readonly Control invoker;
         private readonly KeyboardHook hook;
-        private readonly SoundPlayer shutter, highlightStartSound, highlightDoneSound;
+        private readonly SoundPlayer shutter, highlightStartSound, highlightDoneSound, recordOnSound, recordOffSound;
         private HighlightRecorder recorder;
         private int highlightsSaving;
         private long lastHighlightPress;
+        private readonly DoublePress highlightPresses = new DoublePress();
+        private readonly System.Windows.Forms.Timer highlightPressTimer = new System.Windows.Forms.Timer();
         private readonly List<Task> saving = new List<Task>(); // 종료할 때 마저 기다릴 저장 작업
         private readonly EventHandler displayChanged;
         private ToolStripMenuItem openLastItem;
@@ -141,6 +176,10 @@ namespace InsertCapture
             shutter = LoadSound(Shutter.BuildWav());
             highlightStartSound = LoadSound(Shutter.BuildTones(880));
             highlightDoneSound = LoadSound(Shutter.BuildTones(660, 990));
+            recordOnSound = LoadSound(Shutter.BuildTones(523, 659, 784)); // 올라가는 소리: 켜짐
+            recordOffSound = LoadSound(Shutter.BuildTones(784, 659, 523)); // 내려가는 소리: 꺼짐
+            highlightPressTimer.Interval = (int)(DoublePress.Window / (Clock.Second / 1000));
+            highlightPressTimer.Tick += delegate { FinishSinglePress(); };
 
             tray = new NotifyIcon();
             tray.Icon = AppIconImage;
@@ -165,7 +204,11 @@ namespace InsertCapture
                 hook.HighlightKey = Config.HighlightHotkey;
                 hook.Swallow = Config.SwallowKey;
                 hook.Pressed += delegate { invoker.BeginInvoke((MethodInvoker)CaptureNow); };
-                hook.HighlightPressed += delegate { invoker.BeginInvoke((MethodInvoker)SaveHighlightNow); };
+                hook.HighlightPressed += delegate
+                {
+                    long pressed = Clock.Now(); // UI가 잠깐 밀려도 누른 간격을 정확히 재도록 여기서 기록한다
+                    invoker.BeginInvoke((MethodInvoker)delegate { HighlightKeyPressed(pressed); });
+                };
             }
             catch (Exception ex)
             {
@@ -250,6 +293,21 @@ namespace InsertCapture
             if (restart) ApplyHighlightSettings();
         }
 
+        // 설정 창을 열지 않고 녹화만 켜고 끈다(트레이 메뉴, 알림, 단축키 두 번)
+        internal void TurnHighlight(bool on)
+        {
+            if (exiting) return;
+            SetHighlight(on, Config.HighlightFps, Config.HighlightFullRes, Config.HighlightAudio);
+            if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.SyncHighlight();
+            if (Config.Sound) Play(on ? recordOnSound : recordOffSound); // 게임 중에는 알림이 안 보일 수 있다
+            if (!on) ShowBalloon(2500, "하이라이트 녹화를 껐습니다", Config.HighlightDoublePress
+                ? "다시 켜려면 " + Config.HighlightHotkey + " 키를 빠르게 두 번 누르세요." : "다시 켜려면 트레이 메뉴에서 하이라이트 녹화 켜기를 누르세요.", ToolTipIcon.Info, null);
+            else
+                ShowBalloon(4000, "하이라이트 녹화를 켰습니다",
+                    (Config.HighlightOnlyGames ? "게임을 하는 동안 " : "지금부터 ") + Config.HighlightHotkey + " 키를 누르면 직전 30초와 이후 5초를 저장합니다.",
+                    ToolTipIcon.Info, null);
+        }
+
         // 녹화할 때와 게임 목록은 녹화를 멈추지 않고 바꾼다
         internal void SetHighlightTargets(bool onlyGames, string[] games)
         {
@@ -284,19 +342,49 @@ namespace InsertCapture
             }
         }
 
-        private void SaveHighlightNow()
+        // 한 번: 하이라이트 저장, 빠르게 두 번: 녹화 켜기/끄기(설정에서 끄면 기다리지 않고 바로 저장).
+        // 두 번째 누름을 기다리느라 늦게 저장을 시작해도, 처음 누른 시각을 기준으로 저장하므로 영상 구간은 같다.
+        private void HighlightKeyPressed(long time)
+        {
+            if (exiting) return;
+            if (highlightPresses.Expired(time) || !Config.HighlightDoublePress) FinishSinglePress();
+            if (!Config.HighlightDoublePress)
+            {
+                SaveHighlight(time);
+                return;
+            }
+            switch (highlightPresses.Press(time))
+            {
+                case PressKind.First:
+                    highlightPressTimer.Stop();
+                    highlightPressTimer.Start();
+                    break;
+                case PressKind.Double:
+                    highlightPressTimer.Stop();
+                    TurnHighlight(!Config.HighlightEnabled);
+                    break;
+            }
+        }
+
+        private void FinishSinglePress()
+        {
+            highlightPressTimer.Stop();
+            long time = highlightPresses.TakeSingle();
+            if (time != 0) SaveHighlight(time);
+        }
+
+        private void SaveHighlight(long trigger)
         {
             if (exiting) return;
             HighlightRecorder rec = recorder;
             if (rec == null)
             {
                 ShowBalloon(5000, "하이라이트 녹화가 꺼져 있습니다",
-                    "설정에서 하이라이트를 켜면 " + Config.HighlightHotkey + " 키로 직전 30초를 영상으로 저장할 수 있습니다.",
-                    ToolTipIcon.Info, ShowSettings);
+                    (Config.HighlightDoublePress ? Config.HighlightHotkey + " 키를 빠르게 두 번 누르거나 " : "") + "이 알림을 클릭하면 켭니다.",
+                    ToolTipIcon.Info, delegate { TurnHighlight(true); });
                 return;
             }
 
-            long trigger = Clock.Now();
             if (lastHighlightPress != 0 && trigger - lastHighlightPress < Clock.Second) return; // 실수로 두 번 누름
             string source = ScreenGrabber.CurrentSourceName();
             if (rec.NothingToSave)
@@ -437,6 +525,16 @@ namespace InsertCapture
             menu.Items.Add(title);
             menu.Items.Add(new ToolStripSeparator());
 
+            ToolStripMenuItem highlightItem = new ToolStripMenuItem("하이라이트 녹화");
+            highlightItem.Click += delegate { TurnHighlight(!Config.HighlightEnabled); };
+            menu.Opening += delegate
+            {
+                highlightItem.Checked = Config.HighlightEnabled;
+                highlightItem.Text = Config.HighlightEnabled ? "하이라이트 녹화 켜짐  ·  " + Config.HighlightHotkey + " 키로 저장" : "하이라이트 녹화 켜기";
+            };
+            menu.Items.Add(highlightItem);
+            menu.Items.Add(new ToolStripSeparator());
+
             ToolStripMenuItem settingsItem = new ToolStripMenuItem("설정...");
             settingsItem.Font = new Font(settingsItem.Font, FontStyle.Bold);
             settingsItem.Click += delegate { ShowSettings(); };
@@ -486,7 +584,7 @@ namespace InsertCapture
             System.Collections.Generic.List<MethodInvoker> actions = new System.Collections.Generic.List<MethodInvoker>();
             if (show != null) { handles.Add(show); actions.Add(ShowSettings); }
             if (shot != null) { handles.Add(shot); actions.Add(CaptureNow); }
-            if (highlight != null) { handles.Add(highlight); actions.Add(SaveHighlightNow); }
+            if (highlight != null) { handles.Add(highlight); actions.Add(delegate { SaveHighlight(Clock.Now()); }); }
             if (handles.Count == 0) return;
 
             WaitHandle[] waitOn = handles.ToArray();
@@ -633,6 +731,7 @@ namespace InsertCapture
             if (exiting) return;
             exiting = true;
             if (elevationTimer != null) elevationTimer.Stop();
+            highlightPressTimer.Dispose();
             if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.Close();
             if (hook != null) hook.Dispose();
             tray.Visible = false;
@@ -668,6 +767,7 @@ namespace InsertCapture
         private readonly CheckBox startupBox;
         private readonly List<HotkeyRow> hotkeyRows = new List<HotkeyRow>();
         private HotkeyRow recordingRow;
+        private readonly CheckBox highlightOn;
         private readonly Label highlightStatus;
         private readonly System.Windows.Forms.Timer statusTimer;
         private bool loading = true;
@@ -730,6 +830,12 @@ namespace InsertCapture
             Label swallowNote = Note("PrintScreen·F12처럼 다른 프로그램도 쓰는 키를 고를 때 켜세요.");
             swallowNote.Margin = new Padding(18, 0, 0, 0);
             Add(swallowNote);
+            CheckBox doublePress = Check("하이라이트 키를 두 번 눌러 녹화 켜기/끄기", s.HighlightDoublePress);
+            doublePress.CheckedChanged += delegate { s.HighlightDoublePress = doublePress.Checked; Changed(); };
+            Add(doublePress);
+            Label doubleNote = Note("한 번 누르면 저장, 빠르게 두 번 누르면 녹화를 켜고 끕니다.");
+            doubleNote.Margin = new Padding(18, 0, 0, 0);
+            Add(doubleNote);
 
             Add(Section("스크린샷 범위"));
             RadioButton rbWindow = Radio("게임 창만 (제목 표시줄·테두리 제외)", s.Mode == CaptureMode.ActiveWindow);
@@ -777,7 +883,7 @@ namespace InsertCapture
             // ── 오른쪽 ──
             column = right;
             Add(Section("하이라이트"));
-            CheckBox highlightOn = Check("하이라이트 녹화 켜기", s.HighlightEnabled);
+            highlightOn = Check("하이라이트 녹화 켜기", s.HighlightEnabled);
             Add(highlightOn);
             Label highlightNote = Note("백그라운드에서 계속 녹화하다가 단축키를 누르면 직전 30초와 이후 5초를 MP4로 저장합니다. 녹화하는 동안 CPU·GPU를 조금 더 씁니다.");
             highlightNote.Margin = new Padding(18, 0, 0, 4);
@@ -909,6 +1015,13 @@ namespace InsertCapture
             statusTimer.Interval = 1000;
             statusTimer.Tick += delegate { RefreshHighlightStatus(); };
             statusTimer.Start();
+        }
+
+        // 트레이 메뉴에서 녹화를 켜고 껐을 때 창에도 반영한다
+        internal void SyncHighlight()
+        {
+            highlightOn.Checked = app.Config.HighlightEnabled;
+            RefreshHighlightStatus();
         }
 
         protected override void OnLoad(EventArgs e)
@@ -1728,6 +1841,7 @@ namespace InsertCapture
         public string Folder = DefaultFolder;
         public Hotkey Hotkey = Hotkey.Default;
         public bool SwallowKey = false;
+        public bool HighlightDoublePress = true;
         public bool HighlightEnabled = true;
         public Hotkey HighlightHotkey = Hotkey.DefaultHighlight;
         public int HighlightFps = 30;
@@ -1763,6 +1877,7 @@ namespace InsertCapture
                         Hotkey hk = new Hotkey(ReadInt(k, "HotkeyVk", Native.VK_INSERT), (HotkeyMods)(ReadInt(k, "HotkeyMods", 0) & 0xF));
                         if (hk.IsValid) s.Hotkey = hk;
                         s.SwallowKey = ReadInt(k, "SwallowKey", 0) != 0;
+                        s.HighlightDoublePress = ReadInt(k, "HighlightDoublePress", 1) != 0;
                         s.HighlightEnabled = ReadInt(k, "HighlightEnabled", 1) != 0;
                         Hotkey hl = new Hotkey(ReadInt(k, "HighlightVk", Native.VK_INSERT), (HotkeyMods)(ReadInt(k, "HighlightMods", (int)HotkeyMods.Alt) & 0xF));
                         s.HighlightHotkey = PickHighlightKey(hl, s.Hotkey);
@@ -1793,6 +1908,7 @@ namespace InsertCapture
                     k.SetValue("HotkeyVk", Hotkey.Vk, RegistryValueKind.DWord);
                     k.SetValue("HotkeyMods", (int)Hotkey.Mods, RegistryValueKind.DWord);
                     k.SetValue("SwallowKey", SwallowKey ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("HighlightDoublePress", HighlightDoublePress ? 1 : 0, RegistryValueKind.DWord);
                     k.SetValue("HighlightEnabled", HighlightEnabled ? 1 : 0, RegistryValueKind.DWord);
                     k.SetValue("HighlightVk", HighlightHotkey.Vk, RegistryValueKind.DWord);
                     k.SetValue("HighlightMods", (int)HighlightHotkey.Mods, RegistryValueKind.DWord);
